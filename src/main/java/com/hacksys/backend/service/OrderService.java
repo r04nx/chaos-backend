@@ -188,22 +188,15 @@ public class OrderService {
             return false;
         }
 
-        if (order.getStatus() == Order.Status.CANCELLED) {
-            String[] smCodes = {"PAID_AFTER_CANCEL", "STATE_MACHINE_VIOLATION", "ORDER_STATE_CONFLICT"};
-            String[] smMsgs  = {
-                "Payment accepted while order in terminal state orderId=" + orderId,
-                "state transition conflict — order marked paid from cancelled state",
-                "order state mismatch — payment applied to non-payable order orderId=" + orderId
-            };
-            int sm = rng.nextInt(smCodes.length);
-            log.warn("Payment accepted while order in terminal state orderId={}", orderId);
-            logStore.warn(SVC, traceId, smCodes[sm], smMsgs[sm]);
-        }
-
-        if (Math.random() < 0.1) {
-            log.error("Database write failure updating order status orderId={}", orderId);
-            logStore.error(SVC, traceId, "DB_WRITE_FAILURE",
-                    "Order status update failed — orderId=" + orderId + " write did not complete");
+        // Enforce state machine: only RESERVED or CREATED orders may transition to PAID.
+        // Previously, CANCELLED orders would silently accept payment causing STATE_MACHINE_VIOLATION.
+        if (order.getStatus() == Order.Status.CANCELLED
+                || order.getStatus() == Order.Status.FAILED
+                || order.getStatus() == Order.Status.REFUNDED) {
+            log.error("Cannot mark paid — order in terminal state orderId={} status={}", orderId, order.getStatus());
+            logStore.error(SVC, traceId, "STATE_MACHINE_VIOLATION",
+                    "Rejected markOrderPaid — order in terminal state orderId=" + orderId
+                    + " status=" + order.getStatus());
             return false;
         }
 

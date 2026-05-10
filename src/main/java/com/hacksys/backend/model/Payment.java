@@ -18,8 +18,10 @@ public class Payment {
     private Instant createdAt;
     private Instant processedAt;
     private String failureReason;
-    // Intentional: no idempotency key field — enables duplicate charges on retry
     private int attemptCount;
+    // Idempotency key: callers must supply a stable key (e.g. orderId + "_payment")
+    // so that retried requests can be de-duplicated instead of creating duplicate charges.
+    private String idempotencyKey;
 
     public Payment() {}
 
@@ -31,6 +33,7 @@ public class Payment {
         this.status = Status.PENDING;
         this.createdAt = Instant.now();
         this.attemptCount = 1;
+        this.idempotencyKey = orderId + "_payment";
     }
 
     public String getId() { return id; }
@@ -59,4 +62,7 @@ public class Payment {
 
     public int getAttemptCount() { return attemptCount; }
     public void setAttemptCount(int count) { this.attemptCount = count; }
+
+    public String getIdempotencyKey() { return idempotencyKey; }
+    public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
 }
