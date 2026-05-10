@@ -68,18 +68,20 @@ public class PaymentService {
             throw new IllegalArgumentException("Order not found: " + orderId);
         }
 
+        // Reject payments for terminal order states. Previously FAILED and CANCELLED orders
+        // were allowed to proceed to payment, creating orphaned payment records and
+        // ORDER_SYNC_FAILURE / PAY_PARTIAL_WRITE errors when the order-state update failed.
+        if (order.getStatus() == Order.Status.FAILED || order.getStatus() == Order.Status.CANCELLED) {
+            log.error("Payment rejected — order in terminal state orderId={} status={}", orderId, order.getStatus());
+            logStore.error(SVC, traceId, "PAYMENT_REJECTED_TERMINAL_STATE",
+                    "Cannot process payment — order is in terminal state=" + order.getStatus() + " orderId=" + orderId);
+            throw new IllegalStateException("Cannot pay for order in state: " + order.getStatus());
+        }
         if (order.getStatus() != Order.Status.RESERVED && order.getStatus() != Order.Status.CREATED) {
-            String[] warnCodes = {"UNEXPECTED_ORDER_STATUS", "ORDER_STATE_MISMATCH", "AUTH_ON_TERMINAL_ORDER"};
-            String[] warnMsgs = {
-                "payment auth continuing despite terminal order state",
-                "order state mismatch during auth phase — status=" + order.getStatus(),
-                "retry auth accepted — order not in payable state orderId=" + orderId,
-                "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId
-            };
             log.warn("Payment initiated for order in non-standard state orderId={} status={}",
                     orderId, order.getStatus());
-            logStore.warn(SVC, traceId, warnCodes[rng.nextInt(warnCodes.length)],
-                    warnMsgs[rng.nextInt(warnMsgs.length)]);
+            logStore.warn(SVC, traceId, "UNEXPECTED_ORDER_STATUS",
+                    "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId);
         }
 
         log.info("Routing payment through primary processor gateway");
@@ -197,6 +199,9 @@ public class PaymentService {
 
     @Async("taskExecutor")
     public CompletableFuture<Void> schedulePaymentConfirmation(String paymentId, String orderId, String callerTraceId) {
+        // Restore trace context in async thread — MDC is thread-local and lost across thread boundaries.
+        TraceContext.bindTrace("ASYNC-" + callerTraceId);
+        TraceContext.setService(SVC);
         try {
             Thread.sleep(1000 + new Random().nextInt(2000));
         } catch (InterruptedException ignored) {}
