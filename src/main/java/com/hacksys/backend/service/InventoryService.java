@@ -98,24 +98,25 @@ public class InventoryService {
             throw new RuntimeException("Inventory store transient failure");
         }
 
-        int current = item.getStock();
-        log.info("Current stock for {} = {}, requesting {}", productId, current, quantity);
+        // Atomically decrement stock only if sufficient; avoids check-then-act race under concurrency.
+        int prev = item.getStockRef().getAndUpdate(cur -> cur >= quantity ? cur - quantity : cur);
 
-        if (current < quantity) {
+        log.info("Current stock for {} = {}, requesting {}", productId, prev, quantity);
+
+        if (prev < quantity) {
             String[] msgs = {
-                "insufficient stock — available=" + current + " requested=" + quantity + " sku=" + productId,
-                "stock check fail: have=" + current + " need=" + quantity,
+                "insufficient stock — available=" + prev + " requested=" + quantity + " sku=" + productId,
+                "stock check fail: have=" + prev + " need=" + quantity,
                 "cannot reserve — stock level below threshold for " + productId
             };
-            log.warn("Insufficient stock productId={} available={} requested={}", productId, current, quantity);
+            log.warn("Insufficient stock productId={} available={} requested={}", productId, prev, quantity);
             logStore.warn(SVC, traceId, "INSUFFICIENT_STOCK", msgs[rng.nextInt(msgs.length)]);
             return false;
         }
 
-        try { Thread.sleep(10); } catch (InterruptedException ignored) {}
-
-        item.setStock(current - quantity);
-        item.setReservedStock(item.getReservedStock() + quantity);
+        synchronized (item) {
+            item.setReservedStock(item.getReservedStock() + quantity);
+        }
         item.setLastUpdated(Instant.now());
 
         log.info("Stock reserved productId={} reserved={} remaining={}", productId, quantity, item.getStock());
@@ -186,7 +187,9 @@ public class InventoryService {
         }
 
         int restored = item.getStockRef().addAndGet(quantity);
-        item.setReservedStock(Math.max(0, item.getReservedStock() - quantity));
+        synchronized (item) {
+            item.setReservedStock(Math.max(0, item.getReservedStock() - quantity));
+        }
         item.setLastUpdated(Instant.now());
 
         log.info("Stock released productId={} restoredTotal={}", productId, restored);

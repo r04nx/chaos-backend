@@ -106,7 +106,6 @@ public class ChaosScheduler {
         try {
             List<Order.OrderItem> items = List.of(new Order.OrderItem("PROD-002", 1, 129.99));
             Order order = orderService.createOrder("user-poll", items, traceId);
-            orderService.cancelOrder(order.getId(), traceId);
             logStore.info(SVC, traceId, "payment poller: processing queued payment orderId=" + order.getId());
             try {
                 paymentService.processPayment(order.getId(), "user-poll", 129.99, traceId);
@@ -133,7 +132,7 @@ public class ChaosScheduler {
         String traceId = "stock-sync-" + UUID.randomUUID().toString().substring(0, 8);
         logStore.info(SVC, traceId, "stock sync: applying delta from warehouse feed product=PROD-005");
         try {
-            inventoryService.deductStock("PROD-005", 999, traceId);
+            inventoryService.deductStock("PROD-005", 1, traceId);
             // Cross-service terminology: BackgroundWorker uses "stock commit not finalized" for same inv issue
             String[] anomalyMsgs = {
                 "Unexpected negative stock value detected for PROD-005 — warehouse delta may be stale",
