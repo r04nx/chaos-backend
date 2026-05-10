@@ -60,6 +60,19 @@ public class PaymentService {
                     "userId missing for orderId=" + orderId + " — proceeding as anonymous");
         }
 
+        // Idempotency: return existing SUCCESS payment if one already exists for this order
+        List<Payment> existing = paymentsByOrder.get(orderId);
+        if (existing != null) {
+            for (Payment p : existing) {
+                if (p.getStatus() == Payment.Status.SUCCESS) {
+                    log.warn("Idempotency: returning existing payment for orderId={} paymentId={}", orderId, p.getId());
+                    logStore.warn(SVC, traceId, "IDEMPOTENT_PAYMENT_RETURNED",
+                            "Duplicate payment request detected — returning existing paymentId=" + p.getId() + " for orderId=" + orderId);
+                    return p;
+                }
+            }
+        }
+
         Order order = orderService.getOrder(orderId);
         if (order == null) {
             log.error("Payment rejected — order not found orderId={}", orderId);
@@ -123,17 +136,29 @@ public class PaymentService {
 
         try { Thread.sleep(50); } catch (InterruptedException ignored) {}
 
-        boolean orderUpdated = orderService.markOrderPaid(orderId, paymentId, traceId);
+        boolean orderUpdated = false;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+                try { Thread.sleep(200L * attempt); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                logStore.warn(SVC, traceId, "ORDER_UPDATE_RETRY",
+                        "Retrying order status update attempt=" + (attempt + 1) + " orderId=" + orderId);
+            }
+            orderUpdated = orderService.markOrderPaid(orderId, paymentId, traceId);
+            if (orderUpdated) break;
+        }
         if (!orderUpdated) {
             String[] pCodes = {"ORDER_UPDATE_FAILURE", "PAY_PARTIAL_WRITE", "ORDER_SYNC_FAILURE", "PARTIAL_COMMIT"};
             String[] pMsgs  = {
-                "Payment=" + paymentId + " persisted but orderId=" + orderId + " not updated to PAID",
+                "Payment=" + paymentId + " persisted but orderId=" + orderId + " not updated to PAID after retries",
                 "partial write — payment committed but order state not synced",
                 "order sync failed post-payment — orderId=" + orderId,
                 "pay record created, order update skipped — paymentId=" + paymentId
             };
             int pp = rng.nextInt(pCodes.length);
-            log.error("Payment recorded but order status update failed orderId={} paymentId={}",
+            log.error("Payment recorded but order status update failed after retries orderId={} paymentId={}",
                     orderId, paymentId);
             logStore.error(SVC, traceId, pCodes[pp], pMsgs[pp]);
         }
@@ -167,15 +192,10 @@ public class PaymentService {
         Payment latest = payments.get(payments.size() - 1);
 
         if (latest.getStatus() == Payment.Status.REFUNDED) {
-            String[] dupCodes = {"DUPLICATE_REFUND", "REFUND_ALREADY_PROCESSED", "WARN_DUP_REFUND"};
-            String[] dupMsgs  = {
-                "Refund attempt on already-refunded paymentId=" + latest.getId(),
-                "duplicate refund — payment already in REFUNDED state",
-                "refund re-issued for paymentId=" + latest.getId() + " — state not checked"
-            };
-            int dr = rng.nextInt(dupCodes.length);
-            log.warn("Refund requested on payment already in REFUNDED state paymentId={}", latest.getId());
-            logStore.warn(SVC, traceId, dupCodes[dr], dupMsgs[dr]);
+            log.error("Double refund blocked for paymentId={} orderId={}", latest.getId(), orderId);
+            logStore.error(SVC, traceId, "DOUBLE_REFUND_BLOCKED",
+                    "Refund rejected — payment already in REFUNDED state for paymentId=" + latest.getId());
+            throw new IllegalStateException("Payment already refunded: " + latest.getId());
         }
 
         latest.setStatus(Payment.Status.REFUNDED);

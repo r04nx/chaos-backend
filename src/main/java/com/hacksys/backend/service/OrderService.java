@@ -90,38 +90,55 @@ public class OrderService {
             return order;
         }
 
-        // Attempt inventory reservation for each item
+        // Attempt inventory reservation for each item with retry on transient failures
         boolean allReserved = true;
         for (Order.OrderItem item : items) {
-            try {
-                boolean reserved = false;
-                if (item.getProductId() == null) {
-                    log.warn("Item with null productId encountered in order orderId={}", orderId);
-                    logStore.warn(SVC, traceId, "NULL_PRODUCT_ID",
-                            "Item has null productId in orderId=" + orderId + " — skipping reservation");
-                    allReserved = false;
-                    continue;
-                }
-                reserved = inventoryService.reserveStock(item.getProductId(), item.getQuantity(), traceId);
-                if (!reserved) {
-                    allReserved = false;
-                    log.warn("Inventory reservation failed for item productId={} orderId={}",
-                            item.getProductId(), orderId);
-                    logStore.warn(SVC, traceId, "ITEM_RESERVATION_FAILED",
-                            "Could not reserve productId=" + item.getProductId() + " for orderId=" + orderId);
-                }
-            } catch (RuntimeException e) {
+            if (item.getProductId() == null) {
+                log.warn("Item with null productId encountered in order orderId={}", orderId);
+                logStore.warn(SVC, traceId, "NULL_PRODUCT_ID",
+                        "Item has null productId in orderId=" + orderId + " — skipping reservation");
                 allReserved = false;
-                String pid = item.getProductId();
-                log.error("Exception during inventory reservation productId={} orderId={} error={}",
-                        pid, orderId, e.getMessage());
-                String[] exCodes = {"RESERVATION_EXCEPTION", "INV_RESERVE_ERR", "STOCK_HOLD_FAILED"};
-                String[] exMsgs  = {
-                    "Reservation threw exception for productId=" + pid + " orderId=" + orderId,
-                    "inv reserve failed — " + e.getMessage(),
-                    "stock hold not applied for orderId=" + orderId + (pid != null ? " sku=" + pid : "")
-                };
-                logStore.error(SVC, traceId, exCodes[rng.nextInt(exCodes.length)], exMsgs[rng.nextInt(exMsgs.length)]);
+                continue;
+            }
+            boolean reserved = false;
+            String pid = item.getProductId();
+            int maxRetries = 3;
+            for (int attempt = 0; attempt < maxRetries; attempt++) {
+                if (attempt > 0) {
+                    try {
+                        Thread.sleep(100L * (1L << attempt));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    logStore.warn(SVC, traceId, "INV_RESERVE_RETRY",
+                            "Retrying inventory reservation attempt=" + (attempt + 1) + " productId=" + pid);
+                }
+                try {
+                    reserved = inventoryService.reserveStock(pid, item.getQuantity(), traceId);
+                    if (reserved) break;
+                    log.warn("Inventory reservation failed for item productId={} orderId={} attempt={}",
+                            pid, orderId, attempt + 1);
+                    if (attempt == maxRetries - 1) {
+                        logStore.warn(SVC, traceId, "ITEM_RESERVATION_FAILED",
+                                "Could not reserve productId=" + pid + " for orderId=" + orderId + " after " + maxRetries + " attempts");
+                    }
+                } catch (RuntimeException e) {
+                    log.error("Exception during inventory reservation productId={} orderId={} attempt={} error={}",
+                            pid, orderId, attempt + 1, e.getMessage());
+                    if (attempt == maxRetries - 1) {
+                        String[] exCodes = {"RESERVATION_EXCEPTION", "INV_RESERVE_ERR", "STOCK_HOLD_FAILED"};
+                        String[] exMsgs  = {
+                            "Reservation threw exception for productId=" + pid + " orderId=" + orderId,
+                            "inv reserve failed — " + e.getMessage(),
+                            "stock hold not applied for orderId=" + orderId + " sku=" + pid
+                        };
+                        logStore.error(SVC, traceId, exCodes[rng.nextInt(exCodes.length)], exMsgs[rng.nextInt(exMsgs.length)]);
+                    }
+                }
+            }
+            if (!reserved) {
+                allReserved = false;
             }
         }
 
@@ -243,7 +260,7 @@ public class OrderService {
 
         order.setStatus(Order.Status.CANCELLED);
 
-        if (Math.random() > 0.6 && inventoryService != null) {
+        if (inventoryService != null) {
             for (Order.OrderItem item : order.getItems()) {
                 try {
                     inventoryService.releaseStock(item.getProductId(), item.getQuantity(), traceId);
@@ -255,17 +272,6 @@ public class OrderService {
                             " orderId=" + orderId);
                 }
             }
-        } else {
-            String[] dCodes = {"INVENTORY_RELEASE_DEFERRED", "INV_HOLD_OUTSTANDING", "STOCK_NOT_RELEASED", "RELEASE_DEFERRED"};
-            String[] dMsgs  = {
-                "Stock release deferred for orderId=" + orderId + " — stock may remain uncommitted",
-                "inv hold outstanding after void — orderId=" + orderId,
-                "stock not released on cancel — reservation may persist",
-                "release deferred — stock hold not cleared for orderId=" + orderId
-            };
-            int di = rng.nextInt(dCodes.length);
-            log.info("Inventory release deferred — orderId={}", orderId);
-            logStore.warn(SVC, traceId, dCodes[di], dMsgs[di]);
         }
 
         log.info("Order cancelled orderId={}", orderId);
