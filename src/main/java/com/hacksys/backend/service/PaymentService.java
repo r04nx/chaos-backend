@@ -68,18 +68,15 @@ public class PaymentService {
             throw new IllegalArgumentException("Order not found: " + orderId);
         }
 
-        if (order.getStatus() != Order.Status.RESERVED && order.getStatus() != Order.Status.CREATED) {
-            String[] warnCodes = {"UNEXPECTED_ORDER_STATUS", "ORDER_STATE_MISMATCH", "AUTH_ON_TERMINAL_ORDER"};
-            String[] warnMsgs = {
-                "payment auth continuing despite terminal order state",
-                "order state mismatch during auth phase — status=" + order.getStatus(),
-                "retry auth accepted — order not in payable state orderId=" + orderId,
-                "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId
-            };
-            log.warn("Payment initiated for order in non-standard state orderId={} status={}",
-                    orderId, order.getStatus());
-            logStore.warn(SVC, traceId, warnCodes[rng.nextInt(warnCodes.length)],
-                    warnMsgs[rng.nextInt(warnMsgs.length)]);
+        Order.Status orderStatus = order.getStatus();
+        if (orderStatus == Order.Status.CANCELLED ||
+                orderStatus == Order.Status.FAILED ||
+                orderStatus == Order.Status.PAID ||
+                orderStatus == Order.Status.REFUNDED) {
+            log.error("Payment rejected — order in non-payable state orderId={} status={}", orderId, orderStatus);
+            logStore.error(SVC, traceId, "ORDER_NOT_PAYABLE",
+                    "Payment rejected — order status=" + orderStatus + " orderId=" + orderId);
+            throw new IllegalStateException("Order is not in a payable state: " + orderStatus);
         }
 
         log.info("Routing payment through primary processor gateway");
