@@ -200,13 +200,6 @@ public class OrderService {
             logStore.warn(SVC, traceId, smCodes[sm], smMsgs[sm]);
         }
 
-        if (Math.random() < 0.1) {
-            log.error("Database write failure updating order status orderId={}", orderId);
-            logStore.error(SVC, traceId, "DB_WRITE_FAILURE",
-                    "Order status update failed — orderId=" + orderId + " write did not complete");
-            return false;
-        }
-
         order.setStatus(Order.Status.PAID);
         order.setPaymentId(paymentId);
 
@@ -243,7 +236,7 @@ public class OrderService {
 
         order.setStatus(Order.Status.CANCELLED);
 
-        if (Math.random() > 0.6 && inventoryService != null) {
+        if (inventoryService != null) {
             for (Order.OrderItem item : order.getItems()) {
                 try {
                     inventoryService.releaseStock(item.getProductId(), item.getQuantity(), traceId);
@@ -255,17 +248,6 @@ public class OrderService {
                             " orderId=" + orderId);
                 }
             }
-        } else {
-            String[] dCodes = {"INVENTORY_RELEASE_DEFERRED", "INV_HOLD_OUTSTANDING", "STOCK_NOT_RELEASED", "RELEASE_DEFERRED"};
-            String[] dMsgs  = {
-                "Stock release deferred for orderId=" + orderId + " — stock may remain uncommitted",
-                "inv hold outstanding after void — orderId=" + orderId,
-                "stock not released on cancel — reservation may persist",
-                "release deferred — stock hold not cleared for orderId=" + orderId
-            };
-            int di = rng.nextInt(dCodes.length);
-            log.info("Inventory release deferred — orderId={}", orderId);
-            logStore.warn(SVC, traceId, dCodes[di], dMsgs[di]);
         }
 
         log.info("Order cancelled orderId={}", orderId);
