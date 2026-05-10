@@ -68,18 +68,14 @@ public class PaymentService {
             throw new IllegalArgumentException("Order not found: " + orderId);
         }
 
-        if (order.getStatus() != Order.Status.RESERVED && order.getStatus() != Order.Status.CREATED) {
-            String[] warnCodes = {"UNEXPECTED_ORDER_STATUS", "ORDER_STATE_MISMATCH", "AUTH_ON_TERMINAL_ORDER"};
-            String[] warnMsgs = {
-                "payment auth continuing despite terminal order state",
-                "order state mismatch during auth phase — status=" + order.getStatus(),
-                "retry auth accepted — order not in payable state orderId=" + orderId,
-                "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId
-            };
-            log.warn("Payment initiated for order in non-standard state orderId={} status={}",
-                    orderId, order.getStatus());
-            logStore.warn(SVC, traceId, warnCodes[rng.nextInt(warnCodes.length)],
-                    warnMsgs[rng.nextInt(warnMsgs.length)]);
+        // Reject payment for orders that are not in a payable state.
+        Order.Status orderStatus = order.getStatus();
+        if (orderStatus != Order.Status.RESERVED && orderStatus != Order.Status.CREATED) {
+            log.error("Payment rejected — order in non-payable state orderId={} status={}", orderId, orderStatus);
+            logStore.error(SVC, traceId, "ORDER_STATE_MISMATCH",
+                    "Payment rejected: order not in payable state orderId=" + orderId + " status=" + orderStatus);
+            throw new IllegalStateException(
+                    "Order " + orderId + " is not in a payable state (current: " + orderStatus + ")");
         }
 
         log.info("Routing payment through primary processor gateway");
@@ -125,17 +121,14 @@ public class PaymentService {
 
         boolean orderUpdated = orderService.markOrderPaid(orderId, paymentId, traceId);
         if (!orderUpdated) {
-            String[] pCodes = {"ORDER_UPDATE_FAILURE", "PAY_PARTIAL_WRITE", "ORDER_SYNC_FAILURE", "PARTIAL_COMMIT"};
-            String[] pMsgs  = {
-                "Payment=" + paymentId + " persisted but orderId=" + orderId + " not updated to PAID",
-                "partial write — payment committed but order state not synced",
-                "order sync failed post-payment — orderId=" + orderId,
-                "pay record created, order update skipped — paymentId=" + paymentId
-            };
-            int pp = rng.nextInt(pCodes.length);
-            log.error("Payment recorded but order status update failed orderId={} paymentId={}",
-                    orderId, paymentId);
-            logStore.error(SVC, traceId, pCodes[pp], pMsgs[pp]);
+            // Compensate: void the payment record to prevent an orphaned successful payment
+            // from being charged without the corresponding order state update.
+            payment.setStatus(Payment.Status.FAILED);
+            log.error("Payment voided — order status update failed orderId={} paymentId={}", orderId, paymentId);
+            logStore.error(SVC, traceId, "ORDER_UPDATE_FAILURE",
+                    "Payment voided: order status update failed after payment persisted orderId=" + orderId
+                    + " paymentId=" + paymentId);
+            throw new IllegalStateException("Order status update failed; payment voided to prevent partial commit");
         }
 
         schedulePaymentConfirmation(paymentId, orderId, traceId);

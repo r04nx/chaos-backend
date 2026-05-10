@@ -106,19 +106,21 @@ public class ChaosScheduler {
         try {
             List<Order.OrderItem> items = List.of(new Order.OrderItem("PROD-002", 1, 129.99));
             Order order = orderService.createOrder("user-poll", items, traceId);
-            orderService.cancelOrder(order.getId(), traceId);
-            logStore.info(SVC, traceId, "payment poller: processing queued payment orderId=" + order.getId());
-            try {
-                paymentService.processPayment(order.getId(), "user-poll", 129.99, traceId);
-                // Cross-service terminology: BackgroundWorker describes the same inv issue differently
-                logStore.warn(SVC, traceId, "UNEXPECTED_PAYMENT_STATE",
-                    "stock commit not finalized — payment accepted for order in non-payable state orderId=" + order.getId());
-                String fulfillTraceId = "fulfill-" + traceId.substring(traceId.length() - 4);
-                logStore.warn(SVC, fulfillTraceId, "FULFILLMENT_DISPATCH_ANOMALY",
-                    "fulfillment dispatch initiated — order state inconsistent orderId=" + order.getId());
-            } catch (RuntimeException e) {
-                String[] gwMsgs = {"gateway retry #1 orderId=" + order.getId(), "pay svc timeout — will retry", "upstream unavailable — orderId=" + order.getId()};
-                logStore.warn(SVC, traceId, "PAYMENT_GATEWAY_UNAVAILABLE", gwMsgs[random.nextInt(gwMsgs.length)]);
+            // Only attempt payment if the order reached a payable state (RESERVED or CREATED).
+            // Previously this worker cancelled the order and then attempted payment, which is
+            // a state machine violation that causes orphaned payments.
+            if (order.getStatus() == Order.Status.RESERVED || order.getStatus() == Order.Status.CREATED) {
+                logStore.info(SVC, traceId, "payment poller: processing queued payment orderId=" + order.getId());
+                try {
+                    paymentService.processPayment(order.getId(), "user-poll", 129.99, traceId);
+                } catch (RuntimeException e) {
+                    String[] gwMsgs = {"gateway retry #1 orderId=" + order.getId(), "pay svc timeout — will retry", "upstream unavailable — orderId=" + order.getId()};
+                    logStore.warn(SVC, traceId, "PAYMENT_GATEWAY_UNAVAILABLE", gwMsgs[random.nextInt(gwMsgs.length)]);
+                }
+            } else {
+                logStore.warn(SVC, traceId, "ORDER_NOT_PAYABLE",
+                    "payment poller: skipping payment — order not in payable state orderId=" + order.getId()
+                    + " status=" + order.getStatus());
             }
         } catch (Exception e) {
             logStore.error(SVC, traceId, "PAYMENT_POLLER_ERROR",
@@ -133,14 +135,11 @@ public class ChaosScheduler {
         String traceId = "stock-sync-" + UUID.randomUUID().toString().substring(0, 8);
         logStore.info(SVC, traceId, "stock sync: applying delta from warehouse feed product=PROD-005");
         try {
-            inventoryService.deductStock("PROD-005", 999, traceId);
-            // Cross-service terminology: BackgroundWorker uses "stock commit not finalized" for same inv issue
-            String[] anomalyMsgs = {
-                "Unexpected negative stock value detected for PROD-005 — warehouse delta may be stale",
-                "stock commit not finalized — inv counter below zero for PROD-005",
-                "warehouse sync produced out-of-range stock level for PROD-005"
-            };
-            logStore.warn(SVC, traceId, "STOCK_LEVEL_ANOMALY", anomalyMsgs[random.nextInt(anomalyMsgs.length)]);
+            // Use a realistic warehouse delta (1–5 units) instead of 999 which would drive
+            // stock deeply negative and corrupt all downstream reservation checks.
+            int warehouseDelta = 1 + random.nextInt(5);
+            inventoryService.deductStock("PROD-005", warehouseDelta, traceId);
+            logStore.info(SVC, traceId, "stock sync: applied delta=" + warehouseDelta + " for PROD-005");
         } catch (Exception e) {
             logStore.error(SVC, traceId, "STOCK_SYNC_ERROR",
                 "stock sync: error applying warehouse delta — " + e.getMessage());
