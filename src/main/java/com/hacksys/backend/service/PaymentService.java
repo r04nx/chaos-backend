@@ -68,18 +68,26 @@ public class PaymentService {
             throw new IllegalArgumentException("Order not found: " + orderId);
         }
 
-        if (order.getStatus() != Order.Status.RESERVED && order.getStatus() != Order.Status.CREATED) {
-            String[] warnCodes = {"UNEXPECTED_ORDER_STATUS", "ORDER_STATE_MISMATCH", "AUTH_ON_TERMINAL_ORDER"};
-            String[] warnMsgs = {
-                "payment auth continuing despite terminal order state",
-                "order state mismatch during auth phase — status=" + order.getStatus(),
-                "retry auth accepted — order not in payable state orderId=" + orderId,
-                "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId
-            };
-            log.warn("Payment initiated for order in non-standard state orderId={} status={}",
-                    orderId, order.getStatus());
-            logStore.warn(SVC, traceId, warnCodes[rng.nextInt(warnCodes.length)],
-                    warnMsgs[rng.nextInt(warnMsgs.length)]);
+        if (order.getStatus() == Order.Status.CANCELLED
+                || order.getStatus() == Order.Status.FAILED
+                || order.getStatus() == Order.Status.REFUNDED) {
+            log.error("Payment rejected — order in terminal state orderId={} status={}", orderId, order.getStatus());
+            logStore.error(SVC, traceId, "PAYMENT_REJECTED_TERMINAL_STATE",
+                    "Cannot process payment for order in terminal state: " + order.getStatus() + " orderId=" + orderId);
+            throw new IllegalStateException("Cannot process payment for order in state: " + order.getStatus());
+        }
+
+        // Idempotency: return existing successful payment to prevent duplicate charges on retry
+        List<Payment> existingPayments = paymentsByOrder.get(orderId);
+        if (existingPayments != null) {
+            for (Payment existing : existingPayments) {
+                if (existing.getStatus() == Payment.Status.SUCCESS) {
+                    log.warn("Duplicate payment attempt detected — returning existing payment paymentId={} orderId={}", existing.getId(), orderId);
+                    logStore.warn(SVC, traceId, "DUPLICATE_PAYMENT_PREVENTED",
+                            "Idempotency check: returning existing payment for orderId=" + orderId + " paymentId=" + existing.getId());
+                    return existing;
+                }
+            }
         }
 
         log.info("Routing payment through primary processor gateway");

@@ -98,25 +98,26 @@ public class InventoryService {
             throw new RuntimeException("Inventory store transient failure");
         }
 
-        int current = item.getStock();
-        log.info("Current stock for {} = {}, requesting {}", productId, current, quantity);
+        // Atomic check-then-act to prevent race condition and overselling
+        synchronized (item) {
+            int current = item.getStock();
+            log.info("Current stock for {} = {}, requesting {}", productId, current, quantity);
 
-        if (current < quantity) {
-            String[] msgs = {
-                "insufficient stock — available=" + current + " requested=" + quantity + " sku=" + productId,
-                "stock check fail: have=" + current + " need=" + quantity,
-                "cannot reserve — stock level below threshold for " + productId
-            };
-            log.warn("Insufficient stock productId={} available={} requested={}", productId, current, quantity);
-            logStore.warn(SVC, traceId, "INSUFFICIENT_STOCK", msgs[rng.nextInt(msgs.length)]);
-            return false;
+            if (current < quantity) {
+                String[] msgs = {
+                    "insufficient stock — available=" + current + " requested=" + quantity + " sku=" + productId,
+                    "stock check fail: have=" + current + " need=" + quantity,
+                    "cannot reserve — stock level below threshold for " + productId
+                };
+                log.warn("Insufficient stock productId={} available={} requested={}", productId, current, quantity);
+                logStore.warn(SVC, traceId, "INSUFFICIENT_STOCK", msgs[rng.nextInt(msgs.length)]);
+                return false;
+            }
+
+            item.setStock(current - quantity);
+            item.setReservedStock(item.getReservedStock() + quantity);
+            item.setLastUpdated(Instant.now());
         }
-
-        try { Thread.sleep(10); } catch (InterruptedException ignored) {}
-
-        item.setStock(current - quantity);
-        item.setReservedStock(item.getReservedStock() + quantity);
-        item.setLastUpdated(Instant.now());
 
         log.info("Stock reserved productId={} reserved={} remaining={}", productId, quantity, item.getStock());
         if (rng.nextInt(10) < 8) {
@@ -147,19 +148,18 @@ public class InventoryService {
             return true;
         }
 
-        int newStock = item.getStockRef().addAndGet(-quantity);
-        if (newStock < 0) {
-            String[] negCodes = {"NEGATIVE_STOCK", "STOCK_BELOW_ZERO", "INV_COUNTER_UNDERFLOW", "STOCK_LEVEL_ANOMALY"};
-            String[] negMsgs = {
-                "Unexpected negative stock detected for " + productId + " value=" + newStock,
-                "stock counter below threshold — prod=" + productId + " val=" + newStock,
-                "inventory level underflow for " + productId,
-                "stock value out of expected range current=" + newStock
-            };
-            int p = rng.nextInt(negCodes.length);
-            log.warn("stock below zero productId={} stock={}", productId, newStock);
-            logStore.warn(SVC, traceId, negCodes[p], negMsgs[p]);
-        }
+        // Use CAS loop to prevent negative stock
+        int currentStock, newStock;
+        do {
+            currentStock = item.getStockRef().get();
+            newStock = currentStock - quantity;
+            if (newStock < 0) {
+                log.error("Deduction would cause negative stock productId={} current={} requested={}", productId, currentStock, quantity);
+                logStore.error(SVC, traceId, "DEDUCT_INSUFFICIENT_STOCK",
+                        "Cannot deduct " + quantity + " from " + productId + " — only " + currentStock + " available");
+                return false;
+            }
+        } while (!item.getStockRef().compareAndSet(currentStock, newStock));
 
         item.setLastUpdated(Instant.now());
         log.info("Stock deducted productId={} newStock={}", productId, newStock);
