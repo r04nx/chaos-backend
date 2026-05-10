@@ -133,14 +133,21 @@ public class ChaosScheduler {
         String traceId = "stock-sync-" + UUID.randomUUID().toString().substring(0, 8);
         logStore.info(SVC, traceId, "stock sync: applying delta from warehouse feed product=PROD-005");
         try {
-            inventoryService.deductStock("PROD-005", 999, traceId);
-            // Cross-service terminology: BackgroundWorker uses "stock commit not finalized" for same inv issue
-            String[] anomalyMsgs = {
-                "Unexpected negative stock value detected for PROD-005 — warehouse delta may be stale",
-                "stock commit not finalized — inv counter below zero for PROD-005",
-                "warehouse sync produced out-of-range stock level for PROD-005"
-            };
-            logStore.warn(SVC, traceId, "STOCK_LEVEL_ANOMALY", anomalyMsgs[random.nextInt(anomalyMsgs.length)]);
+            // Guard against over-deduction: only deduct what is actually available.
+            // Previously this deducted 999 units unconditionally from a product with ~8 units,
+            // driving stock deeply negative and causing all subsequent reservations to fail.
+            com.hacksys.backend.model.InventoryItem item = inventoryService.getItem("PROD-005");
+            if (item != null) {
+                int available = item.getStock();
+                int warehouseDelta = Math.min(1, available); // apply at most 1-unit delta per sync cycle
+                if (warehouseDelta > 0) {
+                    inventoryService.deductStock("PROD-005", warehouseDelta, traceId);
+                    logStore.info(SVC, traceId, "stock sync: applied delta=" + warehouseDelta + " product=PROD-005 remaining=" + item.getStock());
+                } else {
+                    logStore.warn(SVC, traceId, "STOCK_SYNC_SKIPPED",
+                        "stock sync: skipped deduction — insufficient stock for PROD-005 available=" + available);
+                }
+            }
         } catch (Exception e) {
             logStore.error(SVC, traceId, "STOCK_SYNC_ERROR",
                 "stock sync: error applying warehouse delta — " + e.getMessage());

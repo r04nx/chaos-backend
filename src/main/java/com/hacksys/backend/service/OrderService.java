@@ -102,8 +102,37 @@ public class OrderService {
                     allReserved = false;
                     continue;
                 }
-                reserved = inventoryService.reserveStock(item.getProductId(), item.getQuantity(), traceId);
-                if (!reserved) {
+                // Retry once on transient failure before marking reservation as failed.
+                // Transient inventory-service exceptions previously propagated immediately,
+                // causing every affected order to be marked FAILED with no recovery attempt.
+                RuntimeException lastException = null;
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    try {
+                        reserved = inventoryService.reserveStock(item.getProductId(), item.getQuantity(), traceId);
+                        lastException = null;
+                        break;
+                    } catch (RuntimeException e) {
+                        lastException = e;
+                        if (attempt < 2) {
+                            log.warn("Transient reservation failure attempt={} productId={} orderId={} — retrying",
+                                    attempt, item.getProductId(), orderId);
+                            try { Thread.sleep(50); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                        }
+                    }
+                }
+                if (lastException != null) {
+                    allReserved = false;
+                    String pid = item.getProductId();
+                    log.error("Exception during inventory reservation productId={} orderId={} error={}",
+                            pid, orderId, lastException.getMessage());
+                    String[] exCodes = {"RESERVATION_EXCEPTION", "INV_RESERVE_ERR", "STOCK_HOLD_FAILED"};
+                    String[] exMsgs  = {
+                        "Reservation threw exception for productId=" + pid + " orderId=" + orderId,
+                        "inv reserve failed — " + lastException.getMessage(),
+                        "stock hold not applied for orderId=" + orderId + (pid != null ? " sku=" + pid : "")
+                    };
+                    logStore.error(SVC, traceId, exCodes[rng.nextInt(exCodes.length)], exMsgs[rng.nextInt(exMsgs.length)]);
+                } else if (!reserved) {
                     allReserved = false;
                     log.warn("Inventory reservation failed for item productId={} orderId={}",
                             item.getProductId(), orderId);
@@ -113,15 +142,10 @@ public class OrderService {
             } catch (RuntimeException e) {
                 allReserved = false;
                 String pid = item.getProductId();
-                log.error("Exception during inventory reservation productId={} orderId={} error={}",
+                log.error("Unexpected exception during inventory reservation productId={} orderId={} error={}",
                         pid, orderId, e.getMessage());
-                String[] exCodes = {"RESERVATION_EXCEPTION", "INV_RESERVE_ERR", "STOCK_HOLD_FAILED"};
-                String[] exMsgs  = {
-                    "Reservation threw exception for productId=" + pid + " orderId=" + orderId,
-                    "inv reserve failed — " + e.getMessage(),
-                    "stock hold not applied for orderId=" + orderId + (pid != null ? " sku=" + pid : "")
-                };
-                logStore.error(SVC, traceId, exCodes[rng.nextInt(exCodes.length)], exMsgs[rng.nextInt(exMsgs.length)]);
+                logStore.error(SVC, traceId, "RESERVATION_EXCEPTION",
+                        "Unexpected reservation error for productId=" + pid + " orderId=" + orderId);
             }
         }
 
@@ -200,13 +224,6 @@ public class OrderService {
             logStore.warn(SVC, traceId, smCodes[sm], smMsgs[sm]);
         }
 
-        if (Math.random() < 0.1) {
-            log.error("Database write failure updating order status orderId={}", orderId);
-            logStore.error(SVC, traceId, "DB_WRITE_FAILURE",
-                    "Order status update failed — orderId=" + orderId + " write did not complete");
-            return false;
-        }
-
         order.setStatus(Order.Status.PAID);
         order.setPaymentId(paymentId);
 
@@ -243,7 +260,10 @@ public class OrderService {
 
         order.setStatus(Order.Status.CANCELLED);
 
-        if (Math.random() > 0.6 && inventoryService != null) {
+        // Always release reserved inventory on cancellation.
+        // Previously a probabilistic gate (Math.random() > 0.6) caused ~60% of cancellations
+        // to skip inventory release, leaking reserved stock and starving subsequent orders.
+        if (inventoryService != null) {
             for (Order.OrderItem item : order.getItems()) {
                 try {
                     inventoryService.releaseStock(item.getProductId(), item.getQuantity(), traceId);
@@ -255,17 +275,6 @@ public class OrderService {
                             " orderId=" + orderId);
                 }
             }
-        } else {
-            String[] dCodes = {"INVENTORY_RELEASE_DEFERRED", "INV_HOLD_OUTSTANDING", "STOCK_NOT_RELEASED", "RELEASE_DEFERRED"};
-            String[] dMsgs  = {
-                "Stock release deferred for orderId=" + orderId + " — stock may remain uncommitted",
-                "inv hold outstanding after void — orderId=" + orderId,
-                "stock not released on cancel — reservation may persist",
-                "release deferred — stock hold not cleared for orderId=" + orderId
-            };
-            int di = rng.nextInt(dCodes.length);
-            log.info("Inventory release deferred — orderId={}", orderId);
-            logStore.warn(SVC, traceId, dCodes[di], dMsgs[di]);
         }
 
         log.info("Order cancelled orderId={}", orderId);
@@ -285,6 +294,10 @@ public class OrderService {
 
     @Async("taskExecutor")
     public CompletableFuture<Void> schedulePostCreationAudit(String orderId, String callerTraceId) {
+        // Restore trace context in async thread — MDC is thread-local and is not inherited
+        // by Spring's @Async thread pool, causing all async log entries to appear orphaned.
+        TraceContext.bindTrace("ASYNC-" + callerTraceId);
+        TraceContext.setService(SVC);
         try {
             Thread.sleep(2000 + new Random().nextInt(3000));
         } catch (InterruptedException ignored) {}
