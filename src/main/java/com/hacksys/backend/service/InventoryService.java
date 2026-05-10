@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -98,24 +99,30 @@ public class InventoryService {
             throw new RuntimeException("Inventory store transient failure");
         }
 
-        int current = item.getStock();
-        log.info("Current stock for {} = {}, requesting {}", productId, current, quantity);
+        // Atomic CAS loop: prevents race condition where concurrent threads both read sufficient
+        // stock, both pass the check, and both decrement — causing overselling or negative stock.
+        AtomicInteger stockRef = item.getStockRef();
+        int current;
+        int updated;
+        do {
+            current = stockRef.get();
+            log.info("Current stock for {} = {}, requesting {}", productId, current, quantity);
+            if (current < quantity) {
+                String[] msgs = {
+                    "insufficient stock — available=" + current + " requested=" + quantity + " sku=" + productId,
+                    "stock check fail: have=" + current + " need=" + quantity,
+                    "cannot reserve — stock level below threshold for " + productId
+                };
+                log.warn("Insufficient stock productId={} available={} requested={}", productId, current, quantity);
+                logStore.warn(SVC, traceId, "INSUFFICIENT_STOCK", msgs[rng.nextInt(msgs.length)]);
+                return false;
+            }
+            updated = current - quantity;
+        } while (!stockRef.compareAndSet(current, updated));
 
-        if (current < quantity) {
-            String[] msgs = {
-                "insufficient stock — available=" + current + " requested=" + quantity + " sku=" + productId,
-                "stock check fail: have=" + current + " need=" + quantity,
-                "cannot reserve — stock level below threshold for " + productId
-            };
-            log.warn("Insufficient stock productId={} available={} requested={}", productId, current, quantity);
-            logStore.warn(SVC, traceId, "INSUFFICIENT_STOCK", msgs[rng.nextInt(msgs.length)]);
-            return false;
+        synchronized (item) {
+            item.setReservedStock(item.getReservedStock() + quantity);
         }
-
-        try { Thread.sleep(10); } catch (InterruptedException ignored) {}
-
-        item.setStock(current - quantity);
-        item.setReservedStock(item.getReservedStock() + quantity);
         item.setLastUpdated(Instant.now());
 
         log.info("Stock reserved productId={} reserved={} remaining={}", productId, quantity, item.getStock());
@@ -144,7 +151,7 @@ public class InventoryService {
             log.error("Deduction attempted on unrecognised product {}", productId);
             logStore.error(SVC, traceId, "DEDUCT_UNKNOWN_PRODUCT",
                     "Stock deduction for unknown product — record not found: " + productId);
-            return true;
+            return false;
         }
 
         int newStock = item.getStockRef().addAndGet(-quantity);
@@ -186,7 +193,9 @@ public class InventoryService {
         }
 
         int restored = item.getStockRef().addAndGet(quantity);
-        item.setReservedStock(Math.max(0, item.getReservedStock() - quantity));
+        synchronized (item) {
+            item.setReservedStock(Math.max(0, item.getReservedStock() - quantity));
+        }
         item.setLastUpdated(Instant.now());
 
         log.info("Stock released productId={} restoredTotal={}", productId, restored);

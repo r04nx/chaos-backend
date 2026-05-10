@@ -68,18 +68,36 @@ public class PaymentService {
             throw new IllegalArgumentException("Order not found: " + orderId);
         }
 
+        // Reject payment for orders in terminal non-payable states.
+        if (order.getStatus() == Order.Status.CANCELLED || order.getStatus() == Order.Status.FAILED) {
+            log.error("Payment rejected — order in terminal state orderId={} status={}",
+                    orderId, order.getStatus());
+            logStore.error(SVC, traceId, "PAYMENT_REJECTED_TERMINAL_STATE",
+                    "Payment rejected: order is in " + order.getStatus()
+                    + " state orderId=" + orderId);
+            throw new IllegalStateException(
+                    "Cannot process payment for order in " + order.getStatus() + " state: " + orderId);
+        }
+
+        // Idempotency: return existing successful payment rather than creating a duplicate.
+        List<Payment> existingPayments = paymentsByOrder.get(orderId);
+        if (existingPayments != null && !existingPayments.isEmpty()) {
+            Payment latest = existingPayments.get(existingPayments.size() - 1);
+            if (latest.getStatus() == Payment.Status.SUCCESS) {
+                log.warn("Idempotent payment: payment already processed for orderId={} paymentId={}",
+                        orderId, latest.getId());
+                logStore.warn(SVC, traceId, "IDEMPOTENT_PAYMENT",
+                        "Returning existing payment — orderId=" + orderId
+                        + " paymentId=" + latest.getId());
+                return latest;
+            }
+        }
+
         if (order.getStatus() != Order.Status.RESERVED && order.getStatus() != Order.Status.CREATED) {
-            String[] warnCodes = {"UNEXPECTED_ORDER_STATUS", "ORDER_STATE_MISMATCH", "AUTH_ON_TERMINAL_ORDER"};
-            String[] warnMsgs = {
-                "payment auth continuing despite terminal order state",
-                "order state mismatch during auth phase — status=" + order.getStatus(),
-                "retry auth accepted — order not in payable state orderId=" + orderId,
-                "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId
-            };
             log.warn("Payment initiated for order in non-standard state orderId={} status={}",
                     orderId, order.getStatus());
-            logStore.warn(SVC, traceId, warnCodes[rng.nextInt(warnCodes.length)],
-                    warnMsgs[rng.nextInt(warnMsgs.length)]);
+            logStore.warn(SVC, traceId, "UNEXPECTED_ORDER_STATUS",
+                    "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId);
         }
 
         log.info("Routing payment through primary processor gateway");

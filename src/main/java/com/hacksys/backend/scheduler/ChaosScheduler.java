@@ -133,14 +133,16 @@ public class ChaosScheduler {
         String traceId = "stock-sync-" + UUID.randomUUID().toString().substring(0, 8);
         logStore.info(SVC, traceId, "stock sync: applying delta from warehouse feed product=PROD-005");
         try {
-            inventoryService.deductStock("PROD-005", 999, traceId);
-            // Cross-service terminology: BackgroundWorker uses "stock commit not finalized" for same inv issue
-            String[] anomalyMsgs = {
-                "Unexpected negative stock value detected for PROD-005 — warehouse delta may be stale",
-                "stock commit not finalized — inv counter below zero for PROD-005",
-                "warehouse sync produced out-of-range stock level for PROD-005"
-            };
-            logStore.warn(SVC, traceId, "STOCK_LEVEL_ANOMALY", anomalyMsgs[random.nextInt(anomalyMsgs.length)]);
+            // Only deduct what is available; do not drive stock negative with a stale warehouse delta.
+            com.hacksys.backend.model.InventoryItem prod005 = inventoryService.getItem("PROD-005");
+            if (prod005 != null && prod005.getStock() > 0) {
+                int deductQty = Math.min(1, prod005.getStock());
+                inventoryService.deductStock("PROD-005", deductQty, traceId);
+                logStore.info(SVC, traceId, "stock sync: warehouse delta applied qty=" + deductQty + " product=PROD-005");
+            } else {
+                logStore.warn(SVC, traceId, "STOCK_SYNC_SKIPPED",
+                    "stock sync skipped — PROD-005 already at zero or not found");
+            }
         } catch (Exception e) {
             logStore.error(SVC, traceId, "STOCK_SYNC_ERROR",
                 "stock sync: error applying warehouse delta — " + e.getMessage());
