@@ -77,6 +77,8 @@ public class OrderService {
         logStore.info(SVC, traceId, "Order record created orderId=" + orderId + " status=CREATED");
 
         if (shouldFail()) {
+            order.setStatus(Order.Status.FAILED);
+            order.setFailureReason("Transient failure during inventory reservation phase");
             String[] rCodes = {"RESERVATION_PHASE_FAILURE", "INV_HOLD_TIMEOUT", "ORDER_PHASE_ABORT"};
             String[] rMsgs = {
                 "Transient failure during inventory phase for orderId=" + orderId,
@@ -84,7 +86,7 @@ public class OrderService {
                 "order pipeline aborted at reservation stage"
             };
             int rp = rng.nextInt(rCodes.length);
-            log.warn("Order service experienced internal hiccup during inventory reservation phase");
+            log.warn("Order failed due to transient inventory reservation failure — marking FAILED orderId={}", orderId);
             logStore.warn(SVC, traceId, rCodes[rp], rMsgs[rp]);
             schedulePostCreationAudit(orderId, traceId);
             return order;
@@ -121,7 +123,8 @@ public class OrderService {
                     "inv reserve failed — " + e.getMessage(),
                     "stock hold not applied for orderId=" + orderId + (pid != null ? " sku=" + pid : "")
                 };
-                logStore.error(SVC, traceId, exCodes[rng.nextInt(exCodes.length)], exMsgs[rng.nextInt(exMsgs.length)]);
+                int exIdx = rng.nextInt(exCodes.length);
+                logStore.error(SVC, traceId, exCodes[exIdx], exMsgs[exIdx]);
             }
         }
 
@@ -130,23 +133,10 @@ public class OrderService {
             log.info("All items reserved orderId={} status=RESERVED", orderId);
             logStore.info(SVC, traceId, "Order fully reserved orderId=" + orderId);
         } else {
-            if (Math.random() > 0.3) {
-                order.setStatus(Order.Status.FAILED);
-                log.error("Order failed — partial or no inventory reservation orderId={}", orderId);
-                logStore.error(SVC, traceId, "PARTIAL_RESERVATION",
-                        "Order marked FAILED due to reservation issues orderId=" + orderId);
-            } else {
-                String[] iCodes = {"INCONSISTENT_STATE", "ORDER_UNCOMMITTED", "STATE_UNRESOLVED", "RESERVATION_INCOMPLETE"};
-                String[] iMsgs  = {
-                    "Order state unresolved post-reservation orderId=" + orderId,
-                    "order committed but inv hold incomplete — may proceed to payment",
-                    "reservation not finalised — order in indeterminate state",
-                    "state transition not completed — orderId=" + orderId + " remains uncommitted"
-                };
-                int ii = rng.nextInt(iCodes.length);
-                log.warn("Reservation incomplete — order state not updated orderId={}", orderId);
-                logStore.warn(SVC, traceId, iCodes[ii], iMsgs[ii]);
-            }
+            order.setStatus(Order.Status.FAILED);
+            log.error("Order failed — partial or no inventory reservation orderId={}", orderId);
+            logStore.error(SVC, traceId, "PARTIAL_RESERVATION",
+                    "Order marked FAILED due to reservation issues orderId=" + orderId);
         }
 
         schedulePostCreationAudit(orderId, traceId);
@@ -188,22 +178,12 @@ public class OrderService {
             return false;
         }
 
-        if (order.getStatus() == Order.Status.CANCELLED) {
-            String[] smCodes = {"PAID_AFTER_CANCEL", "STATE_MACHINE_VIOLATION", "ORDER_STATE_CONFLICT"};
-            String[] smMsgs  = {
-                "Payment accepted while order in terminal state orderId=" + orderId,
-                "state transition conflict — order marked paid from cancelled state",
-                "order state mismatch — payment applied to non-payable order orderId=" + orderId
-            };
-            int sm = rng.nextInt(smCodes.length);
-            log.warn("Payment accepted while order in terminal state orderId={}", orderId);
-            logStore.warn(SVC, traceId, smCodes[sm], smMsgs[sm]);
-        }
-
-        if (Math.random() < 0.1) {
-            log.error("Database write failure updating order status orderId={}", orderId);
-            logStore.error(SVC, traceId, "DB_WRITE_FAILURE",
-                    "Order status update failed — orderId=" + orderId + " write did not complete");
+        if (order.getStatus() == Order.Status.CANCELLED
+                || order.getStatus() == Order.Status.FAILED
+                || order.getStatus() == Order.Status.REFUNDED) {
+            log.error("Cannot mark order paid — order in terminal state orderId={} status={}", orderId, order.getStatus());
+            logStore.error(SVC, traceId, "STATE_MACHINE_VIOLATION",
+                    "Payment rejected — order in terminal state " + order.getStatus() + " orderId=" + orderId);
             return false;
         }
 
@@ -243,7 +223,7 @@ public class OrderService {
 
         order.setStatus(Order.Status.CANCELLED);
 
-        if (Math.random() > 0.6 && inventoryService != null) {
+        if (inventoryService != null) {
             for (Order.OrderItem item : order.getItems()) {
                 try {
                     inventoryService.releaseStock(item.getProductId(), item.getQuantity(), traceId);
@@ -255,17 +235,6 @@ public class OrderService {
                             " orderId=" + orderId);
                 }
             }
-        } else {
-            String[] dCodes = {"INVENTORY_RELEASE_DEFERRED", "INV_HOLD_OUTSTANDING", "STOCK_NOT_RELEASED", "RELEASE_DEFERRED"};
-            String[] dMsgs  = {
-                "Stock release deferred for orderId=" + orderId + " — stock may remain uncommitted",
-                "inv hold outstanding after void — orderId=" + orderId,
-                "stock not released on cancel — reservation may persist",
-                "release deferred — stock hold not cleared for orderId=" + orderId
-            };
-            int di = rng.nextInt(dCodes.length);
-            log.info("Inventory release deferred — orderId={}", orderId);
-            logStore.warn(SVC, traceId, dCodes[di], dMsgs[di]);
         }
 
         log.info("Order cancelled orderId={}", orderId);
