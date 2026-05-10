@@ -133,14 +133,14 @@ public class ChaosScheduler {
         String traceId = "stock-sync-" + UUID.randomUUID().toString().substring(0, 8);
         logStore.info(SVC, traceId, "stock sync: applying delta from warehouse feed product=PROD-005");
         try {
-            inventoryService.deductStock("PROD-005", 999, traceId);
-            // Cross-service terminology: BackgroundWorker uses "stock commit not finalized" for same inv issue
-            String[] anomalyMsgs = {
-                "Unexpected negative stock value detected for PROD-005 — warehouse delta may be stale",
-                "stock commit not finalized — inv counter below zero for PROD-005",
-                "warehouse sync produced out-of-range stock level for PROD-005"
-            };
-            logStore.warn(SVC, traceId, "STOCK_LEVEL_ANOMALY", anomalyMsgs[random.nextInt(anomalyMsgs.length)]);
+            com.hacksys.backend.model.InventoryItem item = inventoryService.getItem("PROD-005");
+            if (item != null && item.getStock() > 0) {
+                int delta = Math.min(item.getStock(), 1 + random.nextInt(3));
+                inventoryService.deductStock("PROD-005", delta, traceId);
+                logStore.info(SVC, traceId, "stock sync: applied warehouse delta=" + delta + " for PROD-005");
+            } else {
+                logStore.info(SVC, traceId, "stock sync: PROD-005 stock already at zero, no deduction applied");
+            }
         } catch (Exception e) {
             logStore.error(SVC, traceId, "STOCK_SYNC_ERROR",
                 "stock sync: error applying warehouse delta — " + e.getMessage());
@@ -158,16 +158,15 @@ public class ChaosScheduler {
             Order order = orderService.createOrder("user-retry", items, traceId);
             logStore.info(SVC, traceId, "payment retry worker: retrying authorization orderId=" + order.getId() + " attempt=1");
             for (int attempt = 1; attempt <= 2; attempt++) {
+                // Idempotency guard: skip retry if payment already recorded
+                if (!paymentService.getPaymentsForOrder(order.getId()).isEmpty()) {
+                    logStore.info(SVC, traceId, "payment retry worker: payment already exists, skipping retry orderId=" + order.getId());
+                    break;
+                }
                 try {
                     paymentService.processPayment(order.getId(), "user-retry", 79.98, traceId);
-                    if (attempt == 2) {
-                        String[] dupMsgs = {
-                            "Duplicate payment record created for orderId=" + order.getId() + " retry attempt=" + attempt,
-                            "auth retry collision — second payment record persisted orderId=" + order.getId(),
-                            "pay record conflict detected on retry orderId=" + order.getId()
-                        };
-                        logStore.warn(SVC, traceId, "DUPLICATE_PAYMENT_RECORD", dupMsgs[random.nextInt(dupMsgs.length)]);
-                    }
+                    logStore.info(SVC, traceId, "payment retry worker: payment successful on attempt=" + attempt + " orderId=" + order.getId());
+                    break;
                 } catch (RuntimeException e) {
                     logStore.warn(SVC, traceId, "PAYMENT_RETRY_FAILED",
                         "gateway retry #" + attempt + " failed orderId=" + order.getId() + " — " + e.getMessage());
