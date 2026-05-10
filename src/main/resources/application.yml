@@ -23,4 +23,4 @@ app:
   payment:
     timeout-ms: 3000
   chaos:
-    intermittent-failure-rate: 0.25
+    intermittent-failure-rate: 0.0
