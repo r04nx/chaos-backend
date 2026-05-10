@@ -68,18 +68,28 @@ public class PaymentService {
             throw new IllegalArgumentException("Order not found: " + orderId);
         }
 
-        if (order.getStatus() != Order.Status.RESERVED && order.getStatus() != Order.Status.CREATED) {
-            String[] warnCodes = {"UNEXPECTED_ORDER_STATUS", "ORDER_STATE_MISMATCH", "AUTH_ON_TERMINAL_ORDER"};
-            String[] warnMsgs = {
-                "payment auth continuing despite terminal order state",
-                "order state mismatch during auth phase — status=" + order.getStatus(),
-                "retry auth accepted — order not in payable state orderId=" + orderId,
-                "Payment proceeding for order status=" + order.getStatus() + " orderId=" + orderId
-            };
-            log.warn("Payment initiated for order in non-standard state orderId={} status={}",
+        // Reject payment for orders in terminal states. Previously the service
+        // only warned but continued, allowing payments against CANCELLED/FAILED orders.
+        if (order.getStatus() == Order.Status.CANCELLED
+                || order.getStatus() == Order.Status.FAILED
+                || order.getStatus() == Order.Status.REFUNDED) {
+            log.error("Payment rejected — order in terminal state orderId={} status={}",
                     orderId, order.getStatus());
-            logStore.warn(SVC, traceId, warnCodes[rng.nextInt(warnCodes.length)],
-                    warnMsgs[rng.nextInt(warnMsgs.length)]);
+            logStore.error(SVC, traceId, "AUTH_ON_TERMINAL_ORDER",
+                    "Payment rejected — order not in payable state orderId=" + orderId
+                    + " status=" + order.getStatus());
+            throw new IllegalStateException("Cannot process payment: order " + orderId
+                    + " is in terminal state " + order.getStatus());
+        }
+
+        if (order.getStatus() == Order.Status.PAID) {
+            log.warn("Payment already processed for orderId={}", orderId);
+            logStore.warn(SVC, traceId, "PAYMENT_ALREADY_PROCESSED",
+                    "Duplicate payment attempt — order already PAID orderId=" + orderId);
+            List<Payment> existing = paymentsByOrder.get(orderId);
+            if (existing != null && !existing.isEmpty()) {
+                return existing.get(existing.size() - 1);
+            }
         }
 
         log.info("Routing payment through primary processor gateway");
@@ -110,6 +120,22 @@ public class PaymentService {
                     "Thread interrupted during payment for orderId=" + orderId);
         }
 
+        // De-duplicate using the idempotency key before creating a new payment record.
+        // Previously, every retry unconditionally created a new Payment, allowing duplicate charges.
+        String idempotencyKey = orderId + "_payment";
+        List<Payment> existingPayments = paymentsByOrder.get(orderId);
+        if (existingPayments != null) {
+            for (Payment ep : existingPayments) {
+                if (idempotencyKey.equals(ep.getIdempotencyKey())
+                        && ep.getStatus() == Payment.Status.SUCCESS) {
+                    log.info("Idempotent payment returned — duplicate request suppressed orderId={}", orderId);
+                    logStore.info(SVC, traceId,
+                            "Idempotent response: returning existing payment paymentId=" + ep.getId());
+                    return ep;
+                }
+            }
+        }
+
         // Create payment record
         String paymentId = UUID.randomUUID().toString();
         Payment payment = new Payment(paymentId, orderId, effectiveUserId, amount);
@@ -123,19 +149,30 @@ public class PaymentService {
 
         try { Thread.sleep(50); } catch (InterruptedException ignored) {}
 
-        boolean orderUpdated = orderService.markOrderPaid(orderId, paymentId, traceId);
+        // Retry markOrderPaid up to 3 times with exponential backoff before giving up.
+        // Previously a single failure produced a PAY_PARTIAL_WRITE with no compensating action.
+        boolean orderUpdated = false;
+        int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            orderUpdated = orderService.markOrderPaid(orderId, paymentId, traceId);
+            if (orderUpdated) break;
+            if (attempt < maxAttempts) {
+                log.warn("markOrderPaid failed — retrying attempt={}/{} orderId={}", attempt, maxAttempts, orderId);
+                logStore.warn(SVC, traceId, "ORDER_UPDATE_RETRY",
+                        "Retrying order status update attempt=" + attempt + " orderId=" + orderId);
+                try { Thread.sleep((long) Math.pow(2, attempt) * 100); } catch (InterruptedException ignored) {}
+            }
+        }
+
         if (!orderUpdated) {
-            String[] pCodes = {"ORDER_UPDATE_FAILURE", "PAY_PARTIAL_WRITE", "ORDER_SYNC_FAILURE", "PARTIAL_COMMIT"};
-            String[] pMsgs  = {
-                "Payment=" + paymentId + " persisted but orderId=" + orderId + " not updated to PAID",
-                "partial write — payment committed but order state not synced",
-                "order sync failed post-payment — orderId=" + orderId,
-                "pay record created, order update skipped — paymentId=" + paymentId
-            };
-            int pp = rng.nextInt(pCodes.length);
-            log.error("Payment recorded but order status update failed orderId={} paymentId={}",
-                    orderId, paymentId);
-            logStore.error(SVC, traceId, pCodes[pp], pMsgs[pp]);
+            // Compensating transaction: void the payment record so it cannot be charged again.
+            payment.setStatus(Payment.Status.FAILED);
+            payment.setFailureReason("Order status sync failed after " + maxAttempts + " attempts");
+            log.error("Payment voided after exhausting retries — orderId={} paymentId={}", orderId, paymentId);
+            logStore.error(SVC, traceId, "PAY_PARTIAL_WRITE",
+                    "Payment voided — order state sync failed after retries orderId=" + orderId
+                    + " paymentId=" + paymentId);
+            throw new RuntimeException("Payment could not be finalized: order status sync failed for orderId=" + orderId);
         }
 
         schedulePaymentConfirmation(paymentId, orderId, traceId);
