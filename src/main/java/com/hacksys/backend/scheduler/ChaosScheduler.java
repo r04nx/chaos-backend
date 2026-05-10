@@ -106,19 +106,19 @@ public class ChaosScheduler {
         try {
             List<Order.OrderItem> items = List.of(new Order.OrderItem("PROD-002", 1, 129.99));
             Order order = orderService.createOrder("user-poll", items, traceId);
-            orderService.cancelOrder(order.getId(), traceId);
             logStore.info(SVC, traceId, "payment poller: processing queued payment orderId=" + order.getId());
-            try {
-                paymentService.processPayment(order.getId(), "user-poll", 129.99, traceId);
-                // Cross-service terminology: BackgroundWorker describes the same inv issue differently
-                logStore.warn(SVC, traceId, "UNEXPECTED_PAYMENT_STATE",
-                    "stock commit not finalized — payment accepted for order in non-payable state orderId=" + order.getId());
-                String fulfillTraceId = "fulfill-" + traceId.substring(traceId.length() - 4);
-                logStore.warn(SVC, fulfillTraceId, "FULFILLMENT_DISPATCH_ANOMALY",
-                    "fulfillment dispatch initiated — order state inconsistent orderId=" + order.getId());
-            } catch (RuntimeException e) {
-                String[] gwMsgs = {"gateway retry #1 orderId=" + order.getId(), "pay svc timeout — will retry", "upstream unavailable — orderId=" + order.getId()};
-                logStore.warn(SVC, traceId, "PAYMENT_GATEWAY_UNAVAILABLE", gwMsgs[random.nextInt(gwMsgs.length)]);
+            if (order.getStatus() == Order.Status.RESERVED || order.getStatus() == Order.Status.CREATED) {
+                try {
+                    paymentService.processPayment(order.getId(), "user-poll", 129.99, traceId);
+                    logStore.info(SVC, traceId, "payment poller: payment processed orderId=" + order.getId());
+                } catch (RuntimeException e) {
+                    String[] gwMsgs = {"gateway retry #1 orderId=" + order.getId(), "pay svc timeout — will retry", "upstream unavailable — orderId=" + order.getId()};
+                    logStore.warn(SVC, traceId, "PAYMENT_GATEWAY_UNAVAILABLE", gwMsgs[random.nextInt(gwMsgs.length)]);
+                }
+            } else {
+                logStore.warn(SVC, traceId, "ORDER_NOT_PAYABLE",
+                    "payment poller: skipping payment for order in non-payable state orderId=" + order.getId()
+                    + " status=" + order.getStatus());
             }
         } catch (Exception e) {
             logStore.error(SVC, traceId, "PAYMENT_POLLER_ERROR",
@@ -133,14 +133,9 @@ public class ChaosScheduler {
         String traceId = "stock-sync-" + UUID.randomUUID().toString().substring(0, 8);
         logStore.info(SVC, traceId, "stock sync: applying delta from warehouse feed product=PROD-005");
         try {
-            inventoryService.deductStock("PROD-005", 999, traceId);
-            // Cross-service terminology: BackgroundWorker uses "stock commit not finalized" for same inv issue
-            String[] anomalyMsgs = {
-                "Unexpected negative stock value detected for PROD-005 — warehouse delta may be stale",
-                "stock commit not finalized — inv counter below zero for PROD-005",
-                "warehouse sync produced out-of-range stock level for PROD-005"
-            };
-            logStore.warn(SVC, traceId, "STOCK_LEVEL_ANOMALY", anomalyMsgs[random.nextInt(anomalyMsgs.length)]);
+            int delta = 1 + random.nextInt(3);
+            inventoryService.deductStock("PROD-005", delta, traceId);
+            logStore.info(SVC, traceId, "stock sync: warehouse delta applied product=PROD-005 delta=" + delta);
         } catch (Exception e) {
             logStore.error(SVC, traceId, "STOCK_SYNC_ERROR",
                 "stock sync: error applying warehouse delta — " + e.getMessage());
@@ -157,17 +152,13 @@ public class ChaosScheduler {
             List<Order.OrderItem> items = List.of(new Order.OrderItem("PROD-003", 2, 39.99));
             Order order = orderService.createOrder("user-retry", items, traceId);
             logStore.info(SVC, traceId, "payment retry worker: retrying authorization orderId=" + order.getId() + " attempt=1");
-            for (int attempt = 1; attempt <= 2; attempt++) {
+            boolean paid = false;
+            for (int attempt = 1; attempt <= 2 && !paid; attempt++) {
                 try {
                     paymentService.processPayment(order.getId(), "user-retry", 79.98, traceId);
-                    if (attempt == 2) {
-                        String[] dupMsgs = {
-                            "Duplicate payment record created for orderId=" + order.getId() + " retry attempt=" + attempt,
-                            "auth retry collision — second payment record persisted orderId=" + order.getId(),
-                            "pay record conflict detected on retry orderId=" + order.getId()
-                        };
-                        logStore.warn(SVC, traceId, "DUPLICATE_PAYMENT_RECORD", dupMsgs[random.nextInt(dupMsgs.length)]);
-                    }
+                    paid = true;
+                    logStore.info(SVC, traceId, "payment retry worker: authorization succeeded on attempt=" + attempt
+                        + " orderId=" + order.getId());
                 } catch (RuntimeException e) {
                     logStore.warn(SVC, traceId, "PAYMENT_RETRY_FAILED",
                         "gateway retry #" + attempt + " failed orderId=" + order.getId() + " — " + e.getMessage());
